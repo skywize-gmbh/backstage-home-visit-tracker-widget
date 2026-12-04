@@ -7,7 +7,6 @@
  *  - a "Local data" tab under user settings, rendering the shared reset
  *    registry (see {@link registerLocalDataReset}).
  */
-import React from 'react';
 import {
   createFrontendPlugin,
   SubPageBlueprint,

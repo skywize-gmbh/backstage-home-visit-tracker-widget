@@ -1,11 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { makeStyles } from '@material-ui/core/styles';
-import { useApi } from '@backstage/core-plugin-api';
-import {
-  catalogApiRef,
-  EntityRefLink,
-  type CatalogApi,
-} from '@backstage/plugin-catalog-react';
+import { identityApiRef, useApi } from '@backstage/core-plugin-api';
+import { Progress, ResponseErrorPanel } from '@backstage/core-components';
+import { catalogApiRef, EntityRefLink } from '@backstage/plugin-catalog-react';
 import {
   List,
   ListItem,
@@ -13,8 +10,12 @@ import {
   ListItemSecondaryAction,
   Typography,
 } from '@material-ui/core';
-import { parseEntityRef, type Entity } from '@backstage/catalog-model';
-import { readAll } from './EntityVisitStorage';
+import {
+  parseEntityRef,
+  stringifyEntityRef,
+  type Entity,
+} from '@backstage/catalog-model';
+import { readAll, type EntityVisitEntry } from './EntityVisitStorage';
 
 type CommonProps = {
   limit?: number;
@@ -24,9 +25,11 @@ type CommonProps = {
 type Row = {
   ref: string;
   kind: string;
-  count?: number;
+  count: number;
   lastVisited: string;
 };
+
+type VisitOrder = (a: EntityVisitEntry, b: EntityVisitEntry) => number;
 
 const useStyles = makeStyles(theme => ({
   list: { paddingTop: 0, paddingBottom: 0 },
@@ -39,54 +42,117 @@ const useStyles = makeStyles(theme => ({
   empty: { padding: theme.spacing(2), color: theme.palette.text.secondary },
 }));
 
-async function fetchEntitiesByRefs(
-  api: CatalogApi,
-  refs: string[],
-): Promise<(Entity | undefined)[]> {
-  if (refs.length === 0) return [];
-  const res = await api.getEntitiesByRefs({ entityRefs: refs });
-  return res.items;
-}
+const lower = (s: string) => s.toLocaleLowerCase('en-US');
 
 const displayKind = (k?: string) => {
   const s = (k ?? '').trim();
   return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : 'Entity';
 };
 
-const kindFromRef = (ref: string): string => {
-  try {
-    const { kind } = parseEntityRef(ref);
-    return displayKind(kind);
-  } catch {
-    const m = ref.match(/^([^:]+):/);
-    return displayKind(m?.[1] ?? 'Entity');
-  }
-};
+/** Most visits first; the most recent visit breaks ties. */
+const byCount: VisitOrder = (a, b) =>
+  b.count - a.count || b.lastVisited.localeCompare(a.lastVisited);
 
+/** Most recent visit first. */
+const byRecency: VisitOrder = (a, b) =>
+  b.lastVisited.localeCompare(a.lastVisited);
+
+/**
+ * Pairs visits with the entities the catalog returned for them. The catalog
+ * returns `undefined` for entities that were deleted or that the current user
+ * may not read; those are skipped entirely, so not even the name from the
+ * stored ref is shown.
+ */
 function buildRows(
-  visits: { ref: string; count: number; lastVisited: string }[],
+  visits: EntityVisitEntry[],
   entities: (Entity | undefined)[],
-  allowedKinds?: string[],
 ): Row[] {
-  const allowed = allowedKinds?.map(k => k.toLowerCase());
   const rows: Row[] = [];
-
   visits.forEach((v, i) => {
     const entity = entities[i];
-    const kind = entity ? displayKind(entity.kind) : kindFromRef(v.ref);
-
-    if (allowed && !allowed.includes(kind.toLowerCase())) return;
-
+    if (!entity) return;
     rows.push({
-      ref: v.ref,
-      kind,
+      ref: stringifyEntityRef(entity),
+      kind: displayKind(entity.kind),
       count: v.count,
       lastVisited: v.lastVisited,
     });
   });
-
   return rows;
 }
+
+type VisitRowsState = { loading: boolean; rows: Row[]; error?: Error };
+
+function useVisitRows(
+  order: VisitOrder,
+  limit: number,
+  allowedKinds?: string[],
+): VisitRowsState {
+  const catalogApi = useApi(catalogApiRef);
+  const identityApi = useApi(identityApiRef);
+  const [state, setState] = useState<VisitRowsState>({
+    loading: true,
+    rows: [],
+  });
+  // A string key, so that inline arrays passed by consumers don't trigger a
+  // refetch on every render.
+  const kindsKey = allowedKinds?.map(lower).join('\n');
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const { userEntityRef } = await identityApi.getBackstageIdentity();
+        const allowed = kindsKey === undefined ? undefined : kindsKey.split('\n');
+        const max = Math.max(limit, 1);
+        const candidates = readAll(userEntityRef)
+          // Filter by kind before applying the limit.
+          .filter(
+            v => !allowed || allowed.includes(lower(parseEntityRef(v.ref).kind)),
+          )
+          .sort(order)
+          // Fetch a few extra, so that deleted or hidden entities don't leave
+          // the list short.
+          .slice(0, max * 2);
+
+        const entities =
+          candidates.length > 0
+            ? (
+                await catalogApi.getEntitiesByRefs({
+                  entityRefs: candidates.map(v => v.ref),
+                })
+              ).items
+            : [];
+
+        if (!cancelled) {
+          setState({
+            loading: false,
+            rows: buildRows(candidates, entities).slice(0, max),
+          });
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setState({
+            loading: false,
+            rows: [],
+            error: e instanceof Error ? e : new Error(String(e)),
+          });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [catalogApi, identityApi, order, limit, kindsKey]);
+
+  return state;
+}
+
+const EmptyState = ({ className }: { className: string }) => (
+  <Typography variant="body2" className={className}>
+    No entity visits recorded yet.
+  </Typography>
+);
 
 /**
  * "Top Visited" — entities ordered by how often they have been opened, with the
@@ -97,38 +163,11 @@ export const MostVisitedEntities = ({
   allowedKinds,
 }: CommonProps) => {
   const classes = useStyles();
-  const catalogApi = useApi(catalogApiRef);
-  const [rows, setRows] = useState<Row[]>([]);
+  const { loading, rows, error } = useVisitRows(byCount, limit, allowedKinds);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const visits = readAll();
-      const top = [...visits]
-        .sort(
-          (a, b) =>
-            b.count - a.count || b.lastVisited.localeCompare(a.lastVisited),
-        )
-        .slice(0, Math.max(limit, 1));
-
-      const entities = await fetchEntitiesByRefs(
-        catalogApi,
-        top.map(v => v.ref),
-      );
-      if (!cancelled) setRows(buildRows(top, entities, allowedKinds));
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [catalogApi, limit, allowedKinds]);
-
-  if (rows.length === 0) {
-    return (
-      <Typography variant="body2" className={classes.empty}>
-        No entity visits recorded yet.
-      </Typography>
-    );
-  }
+  if (loading) return <Progress />;
+  if (error) return <ResponseErrorPanel error={error} />;
+  if (rows.length === 0) return <EmptyState className={classes.empty} />;
 
   return (
     <List dense className={classes.list}>
@@ -145,7 +184,7 @@ export const MostVisitedEntities = ({
           />
           <ListItemSecondaryAction className={classes.secondaryAction}>
             <Typography variant="caption" aria-label="Visits">
-              {r.count ?? 0}×
+              {r.count}×
             </Typography>
           </ListItemSecondaryAction>
         </ListItem>
@@ -162,35 +201,11 @@ export const RecentVisitedEntities = ({
   allowedKinds,
 }: CommonProps) => {
   const classes = useStyles();
-  const catalogApi = useApi(catalogApiRef);
-  const [rows, setRows] = useState<Row[]>([]);
+  const { loading, rows, error } = useVisitRows(byRecency, limit, allowedKinds);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const visits = readAll();
-      const recent = [...visits]
-        .sort((a, b) => b.lastVisited.localeCompare(a.lastVisited))
-        .slice(0, Math.max(limit, 1));
-
-      const entities = await fetchEntitiesByRefs(
-        catalogApi,
-        recent.map(v => v.ref),
-      );
-      if (!cancelled) setRows(buildRows(recent, entities, allowedKinds));
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [catalogApi, limit, allowedKinds]);
-
-  if (rows.length === 0) {
-    return (
-      <Typography variant="body2" className={classes.empty}>
-        No entity visits recorded yet.
-      </Typography>
-    );
-  }
+  if (loading) return <Progress />;
+  if (error) return <ResponseErrorPanel error={error} />;
+  if (rows.length === 0) return <EmptyState className={classes.empty} />;
 
   return (
     <List dense className={classes.list}>
@@ -202,7 +217,7 @@ export const RecentVisitedEntities = ({
         >
           <ListItemText
             primary={<EntityRefLink entityRef={r.ref} />}
-            secondary={`${r.kind} • visits: ${r.count ?? 0}`}
+            secondary={`${r.kind} • visits: ${r.count}`}
             primaryTypographyProps={{ variant: 'body2' }}
             secondaryTypographyProps={{
               variant: 'caption',

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { getOrCreateGlobalSingleton } from '@backstage/version-bridge';
 
 /**
  * A single row in the shared "Local data" settings tab. Every plugin that
@@ -29,37 +30,57 @@ export type LocalDataResetEntry = {
 };
 
 /**
- * Module-scoped registry shared across plugins. This is intentionally a plain
- * singleton rather than an extension input so it behaves identically under the
- * legacy app and the New Frontend System, and so future plugins (homepage
- * layout, feeds, …) can contribute without depending on any particular host
- * wiring — they only need to import {@link registerLocalDataReset}.
+ * Registry state. Keep this shape stable across releases: it is shared by
+ * every copy of this package that ends up in the same page.
  */
-const entries = new Map<string, LocalDataResetEntry>();
-const listeners = new Set<() => void>();
+type RegistryState = {
+  entries: Map<string, LocalDataResetEntry>;
+  listeners: Set<() => void>;
+  snapshot: LocalDataResetEntry[];
+};
 
-let snapshot: LocalDataResetEntry[] = [];
+/**
+ * Page-wide registry shared across plugins. It is a plain singleton rather
+ * than an extension input so it behaves identically under the legacy app and
+ * the New Frontend System, and so future plugins (homepage layout, feeds, …)
+ * can contribute without depending on any particular host wiring — they only
+ * need to import {@link registerLocalDataReset}.
+ *
+ * It lives on the global object, so the tab stays complete even if two
+ * versions of this package are bundled.
+ */
+const state = getOrCreateGlobalSingleton<RegistryState>(
+  'skywize:local-data-reset-registry',
+  () => ({ entries: new Map(), listeners: new Set(), snapshot: [] }),
+);
 
 function recompute() {
-  snapshot = [...entries.values()].sort((a, b) => {
+  state.snapshot = [...state.entries.values()].sort((a, b) => {
     const aw = a.order ?? Number.POSITIVE_INFINITY;
     const bw = b.order ?? Number.POSITIVE_INFINITY;
     return aw - bw || a.title.localeCompare(b.title);
   });
-  listeners.forEach(l => l());
+  state.listeners.forEach(l => l());
 }
 
 /**
  * Registers (or replaces, by `id`) a reset entry in the shared "Local data"
  * settings tab. Safe to call at module-evaluation time. Returns an unregister
- * function.
+ * function. Replacing an existing entry logs a warning.
  */
 export function registerLocalDataReset(entry: LocalDataResetEntry): () => void {
-  entries.set(entry.id, entry);
+  const existing = state.entries.get(entry.id);
+  if (existing && existing !== entry) {
+    // eslint-disable-next-line no-console
+    console.warn(
+      `[local-data] Reset entry "${entry.id}" was registered twice; the later registration replaces the earlier one.`,
+    );
+  }
+  state.entries.set(entry.id, entry);
   recompute();
   return () => {
-    if (entries.get(entry.id) === entry) {
-      entries.delete(entry.id);
+    if (state.entries.get(entry.id) === entry) {
+      state.entries.delete(entry.id);
       recompute();
     }
   };
@@ -67,12 +88,12 @@ export function registerLocalDataReset(entry: LocalDataResetEntry): () => void {
 
 /** Current registered entries, sorted for display. */
 export function getLocalDataResets(): LocalDataResetEntry[] {
-  return snapshot;
+  return state.snapshot;
 }
 
 function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
+  state.listeners.add(listener);
+  return () => state.listeners.delete(listener);
 }
 
 /** React hook returning the live, sorted list of registered reset entries. */

@@ -10,8 +10,8 @@ tracks the catalog entities a user opens and surfaces them again:
   per-browser data contributes one row to it (this plugin contributes the
   "Visited entities" row).
 
-Everything is stored in the browser (`localStorage`) per user — **no backend,
-database, or API is required.**
+Everything is stored in the browser (`localStorage`), separately for each
+signed-in user — **no backend, database, or API is required.**
 
 | Recently Visited | Top Visited |
 | --- | --- |
@@ -24,8 +24,9 @@ The plugin ships for **both** frontend systems:
 | Classic (legacy) | `@skywize-gmbh/backstage-home-visit-tracker-widget` |
 | New Frontend System | `@skywize-gmbh/backstage-home-visit-tracker-widget/alpha` |
 
-Verified against Backstage `1.50.x` (`@backstage/frontend-plugin-api` `^0.16`,
-`@backstage/plugin-home-react` `^0.1.37`).
+Verified against Backstage `1.57.x` (`@backstage/frontend-plugin-api` `^1.0`,
+`@backstage/plugin-catalog-react` `^4.0`, `@backstage/plugin-home-react`
+`^0.1.44`). Requires React 18. For older Backstage releases, use `0.1.x`.
 
 ---
 
@@ -176,9 +177,14 @@ registerLocalDataReset({
 The `LocalDataSettingsContent` component renders every registered row plus a
 "Reset all local data" action, and reacts live as rows register.
 
-> The registry lives in this package for now. As the number of contributing
-> plugins grows it can be lifted into a shared `*-local-data-common` package
-> without any change to the contribution API.
+> The registry lives in this package for now. It is a page-wide singleton, so
+> the tab stays complete even if two versions of this package end up in the
+> bundle. As the number of contributing plugins grows it can be lifted into a
+> shared `*-local-data-common` package without any change to the contribution
+> API.
+>
+> Registering an `id` that is already taken replaces the existing row and logs
+> a warning.
 
 ### `LocalDataResetEntry`
 
@@ -204,7 +210,7 @@ The `LocalDataSettingsContent` component renders every registered row plus a
 | `LocalDataSettingsContent` | root | The Local data tab UI. |
 | `VisitTracker`, `useRecordEntityVisit` | root | Record visits from an entity page. |
 | `MostVisitedEntities`, `RecentVisitedEntities` | root | Raw list components. |
-| `recordVisit`, `readEntityVisits`, `clearEntityVisits` | root | Storage primitives. |
+| `recordVisit(userEntityRef, ref)`, `readEntityVisits(userEntityRef)`, `clearEntityVisits()` | root | Storage primitives. `clearEntityVisits` clears the history of every user of this browser. |
 | `registerLocalDataReset`, `useLocalDataResets`, `getLocalDataResets` | root & `/alpha` | Local data contribution API. |
 | `DEFAULT_KINDS`, `DEFAULT_LIMIT` | root | Widget defaults. |
 
@@ -212,21 +218,53 @@ The `LocalDataSettingsContent` component renders every registered row plus a
 
 ## Data & privacy
 
-All state is kept in the visitor's browser under the `entity-visits:v1`
-`localStorage` key (capped at 500 entries). Nothing is sent to a server. Users
-can clear it at any time from the **Local data** settings tab.
+Visits are kept in the visitor's browser, under one `localStorage` key per
+signed-in user (`entity-visits:v2:<userEntityRef>`). Nothing is sent to a
+server.
+
+- **Per user:** each signed-in user only sees their own history, also on a
+  shared browser.
+- **Only what the user may read:** the widgets show an entity only if the
+  catalog returns it for the current user. Deleted entities and entities the
+  user has no read access to are hidden.
+- **Retention:** visits older than 90 days are dropped, and at most 500
+  entities are kept per user.
+- **Clearing:** the **Local data** settings tab clears the visit history of
+  every user of this browser.
+
+---
+
+## Upgrading from 0.1.x
+
+- Requires Backstage `1.57` or newer and React 18.
+- Visit history is now stored per user. The old shared `entity-visits:v1` key
+  cannot be attributed to a user and is deleted on first load, so existing
+  history starts over once.
+- `recordVisit` and `readEntityVisits` take the user entity ref as their first
+  argument. `<VisitTracker />` and `useRecordEntityVisit()` resolve it
+  automatically.
+- "Reset all local data" asks for confirmation and reports rows that could not
+  be cleared.
+
+See [CHANGELOG.md](./CHANGELOG.md) for details.
 
 ---
 
 ## Development
 
+Requires Node.js 22.13 or newer (see `.nvmrc`).
+
 ```bash
 yarn install
-yarn tsc      # type-check
+yarn tsc      # type-check and emit declarations (needed before build)
 yarn lint
 yarn test
 yarn build    # produces dist/ (root + alpha entry points)
 ```
+
+## Security
+
+See [SECURITY.md](./SECURITY.md) for how to report a vulnerability.
 
 ## License
 

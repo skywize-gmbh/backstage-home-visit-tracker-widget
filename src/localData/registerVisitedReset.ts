@@ -10,7 +10,7 @@ registerLocalDataReset({
   id: 'visited-entities',
   title: 'Visited entities',
   description:
-    'The data behind the “Top Visited” and “Recently Visited” homepage widgets.',
+    'The data behind the “Top Visited” and “Recently Visited” homepage widgets, for every user of this browser.',
   buttonLabel: 'Clear',
   successMessage: 'Visited entities cleared.',
   order: 10,
